@@ -1,0 +1,696 @@
+#!/bin/bash
+# mediacap: drive a home capture station (an old Linux laptop's optical drive) from this Mac, over SSH.
+# Written for macOS's bash 3.2. Run `mediacap help` for commands.
+set -o pipefail
+
+CONF="$HOME/.config/mediacap"
+# This tool was called `odd` until Dec 2026: carry its settings over once.
+[ -d "$CONF" ] || { [ -d "$HOME/.config/odd" ] && mv "$HOME/.config/odd" "$CONF"; }
+HERE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+HOST=${MEDIACAP_HOST:-$(cat "$CONF/host" 2>/dev/null)}
+# HostKeyAlias: the laptop's fixed host key is checked by name, so it verifies on any address
+# (the home network or a direct cable).
+SSH_OPTS=(-o ControlMaster=auto -o "ControlPath=$HOME/.ssh/cm-mediacap-%C" -o ControlPersist=120
+          -o "HostKeyAlias=mediacap-${HOST:-none}"
+          -o ServerAliveInterval=15 -o ConnectTimeout=8)
+YES=0
+
+die()  { echo "mediacap: $*" >&2; screen_log "mediacap: $*"; exit 1; }
+say()  { echo "$*" >&2; screen_log "$*"; }
+note() { echo "$*"; screen_log "$*"; }
+mb()   { echo $(( ($1 * 2048 + 524288) / 1048576 )); }
+
+need_host() { [ -n "$HOST" ] || [ -n "${MEDIACAP_FAKE_REMOTE:-}" ] || die "no laptop set yet; run: mediacap host <hostname-or-ip>"; }
+
+# Other addresses to try when the laptop's usual one doesn't answer: ~/.config/mediacap/alt-hosts
+# (put the laptop's direct-cable address there) plus any link-local neighbor.
+alt_hosts() { cat "$CONF/alt-hosts" 2>/dev/null; arp -an 2>/dev/null | sed -n 's/.*(\(169\.254\.[0-9.]*\)).*/\1/p'; }
+find_host() {  # find_host PORT: switch to an alternate address if the usual one is silent
+  [ -n "$HOST" ] && [ -z "${MEDIACAP_FAKE_REMOTE:-}" ] || return 0
+  local port=$1 ip alt
+  ip=$(ssh -G "${SSH_OPTS[@]}" "$HOST" 2>/dev/null | awk '$1=="hostname"{print $2; exit}')
+  ssh "${SSH_OPTS[@]}" -O check "$HOST" >/dev/null 2>&1 && return 0
+  nc -z -G 2 "$ip" "$port" 2>/dev/null && return 0
+  for alt in $(alt_hosts | awk '!seen[$0]++'); do
+    [ "$alt" = "$ip" ] && continue
+    if nc -z -G 1 "$alt" "$port" 2>/dev/null; then
+      SSH_OPTS+=(-o "HostName=$alt"); say "the laptop isn't at $ip; using $alt (direct cable)"; return 0
+    fi
+  done
+  return 0
+}
+
+remote() {
+  need_host
+  if [ -n "${MEDIACAP_FAKE_REMOTE:-}" ]; then "$MEDIACAP_FAKE_REMOTE" "$@"; return; fi
+  ssh "${SSH_OPTS[@]}" "$HOST" mediacap-remote "$@"
+}
+
+real_hostname() {  # what Finder needs for smb:// (resolves ssh config aliases)
+  ssh -G "$HOST" 2>/dev/null | awk '$1=="hostname"{print $2; exit}'
+}
+
+confirm() {
+  [ "$YES" = 1 ] && return 0
+  printf '%s [y/N] ' "$1" >&2
+  read -r a </dev/tty || return 1
+  case "$a" in y|Y|yes|YES) return 0 ;; *) return 1 ;; esac
+}
+
+load_info() { INFO=$(remote info) || die "couldn't reach mediacap-remote on ${HOST:-the laptop} (try: mediacap check)"; }
+get() { printf '%s\n' "$INFO" | sed -n "s/^$1=//p" | head -n1; }
+
+media_type() {  # e.g. DVD+RW, CD-R, DVD-ROM
+  local t
+  t=$(printf '%s\n' "$INFO" | sed -n 's/^ID_CDROM_MEDIA_\([A-Z0-9_]*\)=1$/\1/p' \
+      | grep -v -E '^(STATE|SESSION|TRACK)' | awk '{print length($0), $0}' | sort -rn | head -n1 | cut -d' ' -f2)
+  case "$t" in
+    '') echo "disc" ;;
+    CD|DVD|BD) echo "$t-ROM" ;;
+    *) echo "$t" | sed 's/_PLUS_/+/; s/_PLUS$/+/; s/_/-/g' ;;
+  esac
+}
+rewritable() { case "$(media_type)" in *RW*|*RAM*) return 0 ;; *) return 1 ;; esac; }
+has_disc()   { [ "$(get ID_CDROM_MEDIA)" = 1 ]; }
+
+free_blocks() { df -k "$1" | awk 'NR==2{print int($4/2)}'; }  # 1K blocks -> 2048-byte blocks
+
+safe_name() { printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_' | sed 's/^_*//; s/_*$//'; }
+
+# ---------------------------------------------------------------- commands
+
+cmd_host() {
+  if [ -z "${1:-}" ]; then echo "${HOST:-(not set)}"; return; fi
+  mkdir -p "$CONF" && printf '%s\n' "$1" > "$CONF/host" && echo "laptop set to $1"
+}
+
+cmd_setup() {
+  need_host
+  local samba=""; [ "${1:-}" = --samba ] && samba=--samba
+  say "copying the helper to $HOST..."
+  ssh "${SSH_OPTS[@]}" "$HOST" 'mkdir -p ~/.mediacap-setup' || die "can't ssh to $HOST"
+  scp -q -o "ControlPath=$HOME/.ssh/cm-mediacap-%C" "$HERE/server/mediacap-remote" "$HERE/server/mediacap-mount" \
+      "$HERE/server/mediacap-screen" "$HERE/cdprogress.py" "$HERE/server/setup.sh" "$HOST:.mediacap-setup/" || die "copy failed"
+  # Local extras, if you have any: files in local/ (kept out of git) and libraries
+  # built once and kept on this Mac in ~/.config/mediacap/debs.
+  for x in "$HERE"/local/* "$CONF"/debs/*.deb; do
+    [ -f "$x" ] && { scp -q -o "ControlPath=$HOME/.ssh/cm-mediacap-%C" "$x" "$HOST:.mediacap-setup/" || say "couldn't copy $(basename "$x")"; }
+  done
+  say "installing on $HOST (it may ask for your sudo password there)..."
+  ssh -t "${SSH_OPTS[@]}" "$HOST" "sudo bash ~/.mediacap-setup/setup.sh $samba" || die "setup failed on $HOST"
+  # Drop the shared connection so the next login picks up the new cdrom group.
+  ssh -o "ControlPath=$HOME/.ssh/cm-mediacap-%C" -O exit "$HOST" 2>/dev/null
+  cmd_check
+}
+
+# The laptop boots the Debian installer stick and lives in RAM, so after every boot this
+# rebuilds the system it needs: debootstrap into /mediacap, wire it up (mediacap-up.sh), install
+# mediacap-remote. It talks to the installer's own SSH (user `installer`, port 22, menu only)
+# through expect, typing into the shell window the installer keeps open in screen.
+di_clean() { perl -pe 's/\e\[[0-9;?]*[a-zA-Z]//g; s/\e[()][0-9A-B]//g; s/\r//g'; }
+di() {  # run shell commands in the installer, print their output
+  expect -f "$HERE/server/di-run.exp" "$1" 2>&1 | di_clean \
+    | awk '/==BEGIN/{f=1;next} /==END/{exit} f' | grep -v '^[[:space:]]*$'
+}
+di_send() {  # di_send LOCALFILE REMOTEPATH  (verifies the md5)
+  local want got
+  expect -f "$HERE/server/di-send.exp" "$(base64 < "$1" | tr -d '\n')" "$2" >/dev/null 2>&1
+  want=$(md5 -q "$1"); got=$(di "md5sum $2" | awk '{print $1}' | tail -n1)
+  [ "$want" = "$got" ] || die "copying $(basename "$1") to the installer failed"
+}
+
+cmd_boot() {
+  need_host
+  local cfg ip key pub out i
+  find_host 22
+  cfg=$(ssh -G "${SSH_OPTS[@]}" "$HOST" 2>/dev/null)
+  ip=$(printf '%s\n' "$cfg" | awk '$1=="hostname"{print $2; exit}')
+  key=$(printf '%s\n' "$cfg" | awk '$1=="identityfile"{print $2; exit}'); key=${key/#\~/$HOME}
+  [ -r "$key.pub" ] || die "no public key at $key.pub"
+  if [ "${1:-}" != --force ] && ssh "${SSH_OPTS[@]}" -o ConnectTimeout=4 "$HOST" 'command -v mediacap-remote' >/dev/null 2>&1; then
+    echo "the laptop is already up"; cmd_check; return
+  fi
+  nc -z -G 4 "$ip" 22 2>/dev/null \
+    || die "nothing answers at $ip; is the laptop on and showing 'remote login over ssh'? (if its address changed: edit HostName under 'Host the laptop' in ~/.ssh/config)"
+  export DI_HOST=$ip DI_KEY=$key DI_TIMEOUT=90
+
+  mkdir -p "$CONF"
+  [ -f "$CONF/ssh_host_ed25519_key" ] || ssh-keygen -q -t ed25519 -N '' -C mediacap -f "$CONF/ssh_host_ed25519_key"
+
+  if [[ "$(di '[ -x /mediacap/bin/bash ] && echo HAVE-MEDIACAP')" != *HAVE-MEDIACAP* ]]; then
+    say "building Debian in the laptop's memory (about 3 minutes)..."
+    di "mkdir -p /mediacap && (debootstrap --variant=minbase --include=bash,openssh-server,xorriso,cdparanoia,eject,udev,util-linux,util-linux-extra,procps,python3,python3-libdiscid,kmod trixie /mediacap http://deb.debian.org/debian > /tmp/mediacap-boot.log 2>&1; echo EXIT \$? >> /tmp/mediacap-boot.log) & sleep 1" >/dev/null
+    for i in $(seq 1 60); do
+      sleep 15
+      out=$(di 'tail -n 1 /tmp/mediacap-boot.log')
+      case "$out" in
+        *"EXIT 0"*) break ;;
+        *EXIT*) die "debootstrap failed on the laptop: $(di 'tail -n 5 /tmp/mediacap-boot.log')" ;;
+      esac
+      [ "$i" = 60 ] && die "debootstrap is still running after 15 minutes; last line: $out"
+    done
+  fi
+
+  say "wiring it up..."
+  di_send "$HERE/server/mediacap-up.sh" /tmp/mediacap-up.sh
+  di_send "$CONF/ssh_host_ed25519_key" /tmp/odd_host_key
+  di_send "$CONF/ssh_host_ed25519_key.pub" /tmp/odd_host_key.pub
+  pub=$(cut -d' ' -f1,2 "$key.pub")
+  out=$(DI_TIMEOUT=300 di "sh /tmp/mediacap-up.sh '$pub' > /tmp/mediacap-up.log 2>&1; echo rc=\$?; tail -n 3 /tmp/mediacap-up.log")
+  [[ "$out" == *rc=0* ]] || die "mediacap-up failed: $out"
+
+  # Trust exactly the fixed host key for the laptop's port-2222 system, under its alias name
+  # (so it verifies on the home network and over a direct cable alike).
+  ssh-keygen -R "mediacap-$HOST" >/dev/null 2>&1
+  echo "mediacap-$HOST $(cut -d' ' -f1,2 "$CONF/ssh_host_ed25519_key.pub")" >> "$HOME/.ssh/known_hosts"
+
+  cmd_setup
+}
+
+# Build the bootable mediacap menu card on a card/stick plugged into the laptop (see image/).
+card_stage() {
+  local st=/srv/stage
+  ssh "${SSH_OPTS[@]}" "$HOST" "sudo mkdir -p $st/usr-local-bin && sudo chown -R \$(id -un) $st" || die "can't reach the laptop"
+  scp -q -o "ControlPath=$HOME/.ssh/cm-mediacap-%C" \
+    "$HERE/image/mediacap-menu" "$HERE/image/mediacap-rip" "$HERE/mbtag.py" "$HERE/cdprogress.py" \
+    "$HOST:$st/usr-local-bin/" || die "copy failed"
+  scp -q -o "ControlPath=$HOME/.ssh/cm-mediacap-%C" "$HERE/server/mediacap-remote" "$HERE/server/mediacap-screen" "$HOST:$st/usr-local-bin/"
+  scp -q -o "ControlPath=$HOME/.ssh/cm-mediacap-%C" \
+    "$HERE/image/build-rootfs.sh" "$HERE/image/configure.sh" "$HERE/image/make-card.sh" \
+    "$HERE/image/grub.cfg" "$HERE/image/mediacap.conf" "$HERE/image/README.txt" \
+    "$CONF/ssh_host_ed25519_key" "$CONF/ssh_host_ed25519_key.pub" "$HOST:$st/" || die "copy failed"
+  local key; key=$(ssh -G "$HOST" | awk '$1=="identityfile"{print $2; exit}'); key=${key/#\~/$HOME}
+  scp -q -o "ControlPath=$HOME/.ssh/cm-mediacap-%C" "$key.pub" "$HOST:$st/authorized_keys"
+}
+card_run() { ssh -t "${SSH_OPTS[@]}" "$HOST" "sudo bash /srv/stage/make-card.sh $*"; }
+
+cmd_card() {
+  need_host
+  local sub=${1:-show}; shift || true
+  card_stage
+  case "$sub" in
+    show) card_run show ;;
+    erase)
+      local dev=${1:?usage: mediacap card erase /dev/sdX SIZE} size=${2:?usage: mediacap card erase /dev/sdX SIZE}
+      card_run show
+      echo
+      confirm "ERASE everything on $dev ($size) and make it the mediacap card?" || die "cancelled"
+      card_run partition "$dev" "$size" ;;
+    build|install|clean) card_run "$sub" ;;
+    all) card_run build && card_run install && card_run clean ;;
+    *) die "usage: mediacap card show | erase /dev/sdX SIZE | build | install | clean | all" ;;
+  esac
+}
+
+cmd_check() {
+  local v
+  v=$(remote version 2>/dev/null) || die "mediacap-remote isn't installed on ${HOST:-the laptop}; run: mediacap setup"
+  echo "mediacap-remote v$v on ${HOST:-fake}"
+  remote check
+}
+
+cmd_status() {
+  load_info
+  local vendor model state label blocks audio data
+  vendor=$(get ID_VENDOR); model=$(get ID_MODEL)
+  echo "Drive: ${vendor:-?} ${model:-?} on ${HOST:-fake}" | tr '_' ' '
+  if ! has_disc; then echo "Disc:  none"; return; fi
+  state=$(get ID_CDROM_MEDIA_STATE); label=$(get MEDIACAP_LABEL); blocks=$(get MEDIACAP_BLOCKS)
+  audio=$(get ID_CDROM_MEDIA_TRACK_COUNT_AUDIO); data=$(get ID_CDROM_MEDIA_TRACK_COUNT_DATA)
+  case "$(media_type)" in *-ROM) state=${state:-pressed} ;; esac
+  printf 'Disc:  %s, %s' "$(media_type)" "${state:-unknown state}"
+  [ -n "$label" ] && printf ', "%s"' "$label"
+  [ "${audio:-0}" = 0 ] && [ -n "$blocks" ] && [ "$blocks" -gt 0 ] && printf ', %s MB' "$(mb "$blocks")"
+  [ "${audio:-0}" -gt 0 ] && printf ', %s audio tracks' "$audio"
+  [ "${data:-0}" -gt 0 ] && [ "${audio:-0}" -gt 0 ] && printf ', %s data' "$data"
+  echo
+  [ "$(get MEDIACAP_MOUNTED)" = 1 ] && echo "Share: smb://$(real_hostname)/disc (mounted)"
+  return 0
+}
+
+cmd_rip() {
+  local rescue="" image=0 dest="."
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --rescue) rescue=--rescue ;;
+      --image)  image=1 ;;
+      -*) die "unknown rip option $1" ;;
+      *) dest=$1 ;;
+    esac; shift
+  done
+  [ -d "$dest" ] || die "no such folder: $dest"
+  load_info
+  has_disc || die "no disc in the drive"
+  [ "$(get ID_CDROM_MEDIA_STATE)" = blank ] && die "the disc is blank"
+
+  local label name audio
+  label=$(safe_name "$(get MEDIACAP_LABEL)")
+  name=${label:-disc-$(date +%Y-%m-%d-%H%M)}
+  audio=$(get ID_CDROM_MEDIA_TRACK_COUNT_AUDIO)
+
+  if [ "${MEDIACAP_IN_BATCH:-0}" != 1 ]; then
+    screen_on
+    if [ "${MEDIACAP_NO_PROGRESS:-0}" = 1 ]; then trap 'screen_off' EXIT; else prog init; trap 'prog finish; screen_off' EXIT; fi
+  fi
+  screen_send C
+  if [ "${audio:-0}" -gt 0 ] && [ "$image" = 0 ]; then
+    rip_audio "$dest" "$name"
+  else
+    rip_image "$dest" "$name" "$rescue"
+  fi
+}
+
+rip_image() {
+  local dest=$1 name=$2 rescue=$3 blocks out base k=1 rc
+  blocks=$(get MEDIACAP_BLOCKS)
+  [ -n "$blocks" ] && [ "$blocks" -gt 0 ] || die "couldn't read the disc's size"
+  [ "$(free_blocks "$dest")" -gt $(( blocks + 25600 )) ] \
+    || die "not enough room in $dest for $(mb "$blocks") MB (plus 50 MB spare)"
+  local total=$(( blocks * 2048 )) title; title="Copying $(media_type)"
+
+  # Map of the files on the disc (its directory only; no file is opened): the pie is colored
+  # by file type and names the file being read; after a rescue it names damaged files.
+  local map=""
+  if [ "${MEDIACAP_NO_MAP:-0}" != 1 ]; then
+    map=$(mktemp "${TMPDIR:-/tmp}/mediacap-map.XXXXXX") || map=""
+    if [ -n "$map" ] && remote filemap 2>/dev/null | python3 -I "$HERE/discmap.py" build "$blocks" > "$map" && [ -s "$map" ]; then
+      export MEDIACAP_MAP=$map
+      title=$(python3 -I "$HERE/discmap.py" summary "$map")
+      say "on the disc: $title"
+      screen_send "M	$(python3 -I "$HERE/discmap.py" screen "$map")"
+    else
+      rm -f "$map"; map=""
+    fi
+  fi
+
+  # A movie: a DVD-Video that's pressed or copy-protected (home-made video DVDs
+  # aren't movies). It gets a tidied title and its own folder in Movies/.
+  # A copy-protected disc is skipped, unless an external reader is installed on the laptop.
+  local movie=0 external="" what=disc
+  if [ -n "$map" ] && python3 -I "$HERE/discmap.py" is-dvd-video "$map"; then
+    local prot; prot=$(remote protection 2>/dev/null)
+    case "$(media_type)" in DVD-ROM) movie=1 ;; esac
+    if [[ "$prot" == *MEDIACAP_PROTECTED=1* ]]; then
+      movie=1
+      if [[ "$prot" == *MEDIACAP_EXTERNAL=1* ]]; then
+        external=1; say "copy-protected disc: using the installed external reader"
+      else
+        [ -n "$map" ] && rm -f "$map"
+        note "This disc is copy-protected; skipping it."
+        return 1
+      fi
+    fi
+    if [ "$movie" = 1 ]; then
+      name=$(python3 -I "$HERE/discmap.py" movie-name "$name"); what=movie
+      title="movie · $title"
+    fi
+  fi
+
+  # Name it: the burned label is suggested on the laptop's screen and here; Enter keeps it, and
+  # after MEDIACAP_NAME_WAIT (10) untouched seconds it goes ahead. Typing on the laptop stops the clock.
+  if [ "${MEDIACAP_ASK_NAME:-1}" = 1 ] && { [ -n "$SCREEN_PID" ] || [ -t 0 ]; }; then
+    local asked; asked=$(python3 -I "$HERE/batchform.py" disc-name "$name" "${MEDIACAP_NAME_WAIT:-10}" "Name this $what") && [ -n "$asked" ] && name=$asked
+  fi
+  # Old CD-Rs often share names ("New CD", "Backup"): number them rather than skip.
+  if [ "$movie" = 1 ]; then
+    mkdir -p "$dest/Movies/$name" || die "can't make $dest/Movies/$name"
+    base="$dest/Movies/$name/$name"
+  else
+    base="$dest/$name"
+  fi
+  out="$base.iso"
+  while [ -e "$out" ] || [ -e "$out.part" ]; do k=$((k + 1)); out="$base ($k).iso"; done
+  # A movie's poster (from its Wikipedia article) fills the disc, like an album cover.
+  local art=""
+  if [ "$movie" = 1 ] && [ "${MEDIACAP_NO_ART:-0}" != 1 ]; then
+    art=$(mktemp "${TMPDIR:-/tmp}/mediacap-art.XXXXXX") || art=""
+    if [ -n "$art" ] && python3 -I "$HERE/coverart.py" --movie "$name" > "$art" 2>/dev/null; then
+      export MEDIACAP_ART=$art
+      screen_send "A	$(paste -s -d '\t' - < "$art")"
+    else
+      rm -f "$art"; art=""
+    fi
+  fi
+  say "copying $(media_type) to $out ($(mb "$blocks") MB)..."
+
+  local errlog="" bad=""
+  if [ -n "$external" ]; then
+    errlog=$(mktemp "${TMPDIR:-/tmp}/mediacap-ext.XXXXXX") || errlog=/dev/null
+    remote read-image --external < "$map" 2>"$errlog" \
+      | prog_pipe --done 0 --total "$total" --title "$title" --label "$(basename "$out")" > "$out.part"
+    rc=${PIPESTATUS[0]}
+    [ "$errlog" != /dev/null ] && { while IFS= read -r l; do say "$l"; done < "$errlog"; bad=$(sed -n 's/^bad lbas: //p' "$errlog"); rm -f "$errlog"; }
+    rescue=external                       # neither the normal read nor the rescue pass below
+  fi
+  if [ -z "$rescue" ]; then
+    remote read-image | prog_pipe --done 0 --total "$total" --title "$title" --label "$(basename "$out")" > "$out.part"
+    rc=${PIPESTATUS[0]}
+  fi
+  if [ -z "$rescue" ] && [ "$rc" = 3 ]; then
+    say "the disc has unreadable spots; reading it again in rescue mode (zeros where it can't read)..."
+    rm -f "$out.part"
+    out="${out%.iso} (damaged).iso"
+    rescue=--rescue
+  fi
+  if [ "$rescue" = --rescue ]; then
+    [ -f "$out.part" ] && rm -f "$out.part"
+    errlog=$(mktemp "${TMPDIR:-/tmp}/mediacap-rescue.XXXXXX") || errlog=/dev/null
+    remote read-image --rescue 2>"$errlog" \
+      | prog_pipe --done 0 --total "$total" --title "$title (rescue)" --label "$(basename "$out")" > "$out.part"
+    rc=${PIPESTATUS[0]}
+    [ "$errlog" != /dev/null ] && { while IFS= read -r l; do say "$l"; done < "$errlog"; bad=$(sed -n 's/^bad lbas: //p' "$errlog"); rm -f "$errlog"; }
+  fi
+  [ "$rc" = 0 ] || { [ -n "$map" ] && rm -f "$map"; die "read failed; the partial image is at $out.part"; }
+  local got; got=$(stat -f %z "$out.part")
+  [ "$got" = $(( blocks * 2048 )) ] || die "got $got bytes, expected $(( blocks * 2048 )); partial image left at $out.part"
+  # Same disc saved before? Keep the earlier copy.
+  local f sum=""
+  for f in "$base.iso" "$base ("*")".iso; do
+    [ -f "$f" ] && [ "$f" != "$out" ] && [ "$(stat -f %z "$f")" = "$got" ] || continue
+    [ -n "$sum" ] || sum=$(md5 -q "$out.part")
+    if [ "$(md5 -q "$f")" = "$sum" ]; then
+      rm -f "$out.part"; [ -n "$map" ] && rm -f "$map"; note "already have this exact disc: $f"; return 0
+    fi
+  done
+  mv "$out.part" "$out"
+  # Unreadable sectors: list the files they hit next to the image, and show them red.
+  if [ -n "$bad" ]; then
+    local report="${out%.iso} - damaged files.txt" hit=""
+    [ -n "$map" ] && hit=$(python3 -I "$HERE/discmap.py" damage "$map" "$bad")
+    { echo "Unreadable sectors on this disc were filled with zeros in $(basename "$out")."
+      echo "Sectors (2048 bytes each): $bad"
+      echo
+      if [ -n "$hit" ]; then echo "Files that include those sectors:"; printf '%s\n' "$hit"
+      elif [ -n "$map" ]; then echo "None of them fall inside a file (only the disc's own records)."
+      else echo "(The disc's file list couldn't be read, so the files hit aren't known.)"; fi
+    } > "$report"
+    note "$( [ -n "$hit" ] && printf '%s file(s) hit by unreadable sectors' "$(printf '%s\n' "$hit" | wc -l | tr -d ' ')" || printf 'unreadable sectors outside any file' ); see $(basename "$report")"
+    if [ -n "$map" ]; then
+      screen_send "M	$(python3 -I "$HERE/discmap.py" screen "$map")"
+      [ "${MEDIACAP_NO_PROGRESS:-0}" = 1 ] || MEDIACAP_MAP=$map prog draw --done "$total" --total "$total" --title "$title" --label "red = unreadable"
+    fi
+  fi
+  [ -n "$map" ] && rm -f "$map"
+  [ -n "$art" ] && rm -f "$art"
+  note "saved $out"
+}
+
+# CD-shaped progress (cdprogress.py): a disc that fills like a pie chart, pinned at the top.
+prog() { python3 -I "$HERE/cdprogress.py" "$@"; }
+prog_pipe() { if [ "${MEDIACAP_NO_PROGRESS:-0}" = 1 ]; then cat; else prog pipe "$@"; fi; }
+
+# The same view on the laptop's own display (server/mediacap-screen). One extra SSH stream carries
+# short lines: log text, the pie (sent by cdprogress.py through MEDIACAP_SCREEN_FD), clear, quit.
+# A fifo we also hold open for reading, so a dropped stream can never kill a rip with
+# SIGPIPE; and we stop writing once the stream's process is gone. MEDIACAP_SCREEN=0 turns it off.
+SCREEN_PID=""; SCREEN_DIR=""
+screen_on() {
+  [ "${MEDIACAP_SCREEN:-1}" = 1 ] && [ -z "$SCREEN_PID" ] || return 0
+  SCREEN_DIR=$(mktemp -d "${TMPDIR:-/tmp}/mediacap-screen.XXXXXX") || return 0
+  mkfifo "$SCREEN_DIR/stream" "$SCREEN_DIR/back" || { rm -rf "${SCREEN_DIR:?}"; SCREEN_DIR=""; return 0; }
+  # stream: lines to the laptop's screen; back: answers typed on the laptop's keyboard.
+  remote screen < "$SCREEN_DIR/stream" > "$SCREEN_DIR/back" 2>/dev/null &
+  SCREEN_PID=$!
+  exec 7<>"$SCREEN_DIR/stream"
+  exec 8<>"$SCREEN_DIR/back"
+  export MEDIACAP_SCREEN_FD=7 MEDIACAP_BACK_FD=8
+  screen_send C
+}
+screen_send() {
+  [ -n "$SCREEN_PID" ] && kill -0 "$SCREEN_PID" 2>/dev/null || return 0
+  printf '%s\n' "$1" >&7 2>/dev/null
+}
+screen_log() { screen_send "L	$(printf '%s' "$*" | tr '\t' ' ')"; }
+screen_off() {
+  [ -n "$SCREEN_PID" ] || return 0
+  screen_send Q; exec 7>&- 8>&-; unset MEDIACAP_SCREEN_FD MEDIACAP_BACK_FD
+  [ -n "$SCREEN_DIR" ] && rm -f "$SCREEN_DIR/stream" "$SCREEN_DIR/back" && rmdir "$SCREEN_DIR"
+  SCREEN_PID=""; SCREEN_DIR=""
+}
+
+fs_name() { printf '%s' "$1" | tr '/:' '--' | sed 's/^[. ]*//; s/[. ]*$//' | cut -c1-120; }
+jq_get() { python3 -I -c 'import json,sys; d=json.load(sys.stdin); v=eval(sys.argv[1],{"d":d}); print("" if v is None else v)' "$1"; }
+
+rip_audio() {
+  local dest=$1 name=$2 dir toc meta found t n i f title tartist artist album date
+  [ "$(free_blocks "$dest")" -gt 460800 ] || die "need about 900 MB free in $dest for an audio CD"
+  toc=$(remote cdtoc) || die "couldn't read the track list"
+  [ -n "$toc" ] || die "no audio tracks found"
+  n=$(printf '%s\n' "$toc" | wc -l | tr -d ' ')
+
+  meta='{"found": false}'
+  if [ "${MEDIACAP_NO_LOOKUP:-0}" != 1 ]; then
+    say "looking the disc up on MusicBrainz..."
+    meta=$( { remote discid; printf '%s\n' "$toc"; } | MEDIACAP_DATA_TRACKS=$(get ID_CDROM_MEDIA_TRACK_COUNT_DATA) python3 -I "$HERE/mbtag.py") || meta='{"found": false}'
+  fi
+  found=$(printf '%s' "$meta" | jq_get 'd.get("found")')
+  if [ "$found" = True ]; then
+    artist=$(printf '%s' "$meta" | jq_get 'd["artist"]'); album=$(printf '%s' "$meta" | jq_get 'd["album"]')
+    date=$(printf '%s' "$meta" | jq_get 'd["date"]')
+    local discs; discs=$(printf '%s' "$meta" | jq_get 'd["discs"]')
+    local dsuf=""; [ "${discs:-1}" -gt 1 ] && dsuf=" (disc $(printf '%s' "$meta" | jq_get 'd["disc"]'))"
+    dir="$dest/$(fs_name "$artist")/$(fs_name "$album${date:+ ($date)}$dsuf")"
+    say "found: $artist, $album${date:+ ($date)}$dsuf"
+  else
+    say "not found on MusicBrainz ($(printf '%s' "$meta" | jq_get 'd.get("error","")')); using track numbers"
+    dir="$dest/$name"
+  fi
+  [ -e "$dir" ] && die "$dir already exists (already ripped?)"
+  mkdir -p "$dir"
+
+  # The album cover, as a blocky picture in its own colors, fills the progress disc
+  # (coverart.py; both this terminal and the laptop's screen). No cover: the rainbow.
+  local art=""
+  if [ "$found" = True ] && [ "${MEDIACAP_NO_ART:-0}" != 1 ]; then
+    art=$(mktemp "${TMPDIR:-/tmp}/mediacap-art.XXXXXX") || art=""
+    if [ -n "$art" ] && python3 -I "$HERE/coverart.py" "$(printf '%s' "$meta" | jq_get 'd["release_id"]')" > "$art" 2>/dev/null; then
+      export MEDIACAP_ART=$art
+      screen_send "A	$(paste -s -d '\t' - < "$art")"
+    else
+      rm -f "$art"; art=""
+    fi
+  fi
+
+  i=0
+  local total done=0 len disc_title
+  total=$(printf '%s\n' "$toc" | awk '{s += $3 * 2352 + 44} END {print s}')
+  disc_title=${album:-Audio CD}${artist:+ - $artist}
+  printf '%s\n' "$toc" | while read -r t _ len; do
+    i=$((i + 1))
+    if [ "$found" = True ]; then
+      title=$(printf '%s' "$meta" | jq_get "d['tracks'][$((i - 1))]['title']")
+      tartist=$(printf '%s' "$meta" | jq_get "d['tracks'][$((i - 1))]['artist']")
+      f=$(printf '%02d %s' "$i" "$(fs_name "$title")")
+    else
+      title=$(printf 'Track %02d' "$i"); tartist=""; f=$title
+    fi
+    say "track $i of $n: $title"
+    if command -v flac >/dev/null; then
+      local tags=(-T "TITLE=$title" -T "TRACKNUMBER=$i" -T "TRACKTOTAL=$n")
+      if [ "$found" = True ]; then
+        tags+=(-T "ARTIST=$tartist" -T "ALBUMARTIST=$artist" -T "ALBUM=$album" -T "DATE=$date"
+               -T "MUSICBRAINZ_ALBUMID=$(printf '%s' "$meta" | jq_get 'd["release_id"]')"
+               -T "MUSICBRAINZ_DISCID=$(printf '%s' "$meta" | jq_get 'd["discid"]')"
+               -T "DISCNUMBER=$(printf '%s' "$meta" | jq_get 'd["disc"]')" -T "DISCTOTAL=${discs:-1}")
+      fi
+      remote read-track "$t" < /dev/null \
+        | prog_pipe --done "$done" --total "$total" --title "$disc_title" --label "Track $i of $n: $title" \
+        | flac -s --best -f "${tags[@]}" -o "$dir/$f.flac" - \
+        || { say "mediacap: track $i failed"; exit 1; }
+    else
+      remote read-track "$t" < /dev/null \
+        | prog_pipe --done "$done" --total "$total" --title "$disc_title" --label "Track $i of $n: $title" \
+        > "$dir/$f.wav" || { say "mediacap: track $i failed"; exit 1; }
+    fi
+    done=$(( done + len * 2352 + 44 ))
+  done || die "rip stopped; partial files are in $dir"
+  printf '%s\n' "$meta" > "$dir/.musicbrainz.json"
+  [ -n "$art" ] && rm -f "$art"
+  note "saved $n tracks in $dir"
+}
+
+cmd_batch() {  # insert, rip, eject, repeat.  mediacap batch [FOLDER]: no folder = ask (here or on the laptop)
+  local dest=${1:-${MEDIACAP_RIPS:-}} n=0
+  trap 'echo; note "Stopped after $n disc(s); ejecting."; remote eject >/dev/null 2>&1; [ "${MEDIACAP_NO_PROGRESS:-0}" = 1 ] || prog finish; screen_off; exit 130' INT TERM
+  export MEDIACAP_IN_BATCH=1
+  screen_on
+  if [ -z "$dest" ]; then
+    # Name the batch and pick a drive, network share or Bonjour server (any link, a direct
+    # cable included), on this terminal or the laptop's keyboard. Creates NAME inside it.
+    dest=$(python3 -I "$HERE/batchform.py") || { screen_off; die "no folder chosen"; }
+  fi
+  [ -d "$dest" ] || { screen_off; die "no such folder: $dest"; }
+  [ "${MEDIACAP_NO_PROGRESS:-0}" = 1 ] || prog init
+  note "Batch mode: rips go to $dest. Put in a disc; Ctrl-C to stop (ejects the disc)."
+  while true; do
+    load_info
+    if ! has_disc; then
+      [ "${waiting:-0}" = 1 ] || { echo; note "Waiting for a disc..."; waiting=1; }
+      sleep 3; continue
+    fi
+    if [ "$(get ID_CDROM_MEDIA_STATE)" = blank ]; then
+      note "This $(media_type) is blank (nothing written on it); ejecting it."
+      remote eject >/dev/null 2>&1; waiting=0; sleep 4; continue
+    fi
+    waiting=0
+    if ( cmd_rip "$dest" ); then n=$((n + 1)); note "done: $n disc(s) this session"
+    else note "that disc didn't rip (see above); ejecting it"; fi
+    remote eject >/dev/null 2>&1
+    sleep 4   # let the slot drive settle before polling again
+  done
+}
+
+cmd_burn() {
+  local src="" test=0 verify=1 label=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --test) test=1 ;;
+      --no-verify) verify=0 ;;
+      --label) label=$2; shift ;;
+      -y|--yes) YES=1 ;;
+      -*) die "unknown burn option $1" ;;
+      *) src=$1 ;;
+    esac; shift
+  done
+  [ -n "$src" ] || die "usage: mediacap burn FILE.iso|FOLDER [--test] [--no-verify] [--label NAME] [-y]"
+  [ -e "$src" ] || die "no such file or folder: $src"
+
+  # Size of what we'll send, in 2048-byte blocks.
+  local blocks kind iso_args=()
+  if [ -d "$src" ]; then
+    command -v xorriso >/dev/null || die "burning a folder needs xorriso (brew install xorriso)"
+    [ -n "$label" ] || label=$(basename "$src")
+    label=$(printf '%s' "$label" | tr -c 'A-Za-z0-9_' '_' | cut -c1-32 | tr a-z A-Z)
+    iso_args=(-as mkisofs -r -J -joliet-long -iso-level 3 -V "$label")
+    blocks=$(xorriso "${iso_args[@]}" -print-size "$src" 2>/dev/null) || die "couldn't build an image of $src"
+    kind="folder $src (as disc \"$label\")"
+  else
+    local bytes; bytes=$(stat -f %z "$src")
+    [ $(( bytes % 2048 )) = 0 ] || die "$src isn't a disc image (size isn't a multiple of 2048 bytes)"
+    blocks=$(( bytes / 2048 ))
+    kind=$src
+  fi
+
+  load_info
+  has_disc || die "no disc in the drive"
+  local type state blank_flag=""
+  type=$(media_type); state=$(get ID_CDROM_MEDIA_STATE)
+  case "$type" in *-ROM) die "the disc in the drive is a pressed $type; put in a blank CD-R, DVD-R or DVD+R (or a RW)" ;; esac
+  if [ "$state" != blank ]; then
+    if rewritable; then
+      blank_flag=--blank
+      say "note: the $type has data on it; it will be erased first"
+    else
+      die "the $type isn't blank ($state); mediacap only burns whole discs"
+    fi
+  fi
+
+  local space; space=$(remote space 2>/dev/null)
+  if [ -n "$space" ] && [ "$space" -gt 0 ] && [ "$blocks" -gt "$space" ]; then
+    die "$(mb "$blocks") MB won't fit on this $type ($(mb "$space") MB free)"
+  fi
+
+  if [ "$test" = 1 ]; then
+    say "simulation only: the drive goes through the motions without writing (not all discs support this; DVD+R doesn't)"
+  else
+    confirm "Burn $kind, $(mb "$blocks") MB, to the $type in the laptop?" || die "cancelled"
+  fi
+
+  local tmp; tmp=$(mktemp -d) || exit 1
+  trap 'rm -rf "${tmp:?}"' EXIT
+  mkfifo "$tmp/fifo"
+  md5 -q < "$tmp/fifo" > "$tmp/sum" &
+  local mpid=$!
+  local topts=(--tsize "$blocks"); [ "$test" = 1 ] && topts+=(--test); [ -n "$blank_flag" ] && topts+=("$blank_flag")
+
+  say "burning $(mb "$blocks") MB..."
+  local ok=1
+  if [ -d "$src" ]; then
+    xorriso "${iso_args[@]}" -o - "$src" 2>/dev/null | tee "$tmp/fifo" | remote burn "${topts[@]}" || ok=0
+  else
+    tee "$tmp/fifo" < "$src" | remote burn "${topts[@]}" || ok=0
+  fi
+  wait "$mpid"
+  [ "$ok" = 1 ] || die "the burn failed (see the messages above)"
+  [ "$test" = 1 ] && { echo "simulation finished OK; nothing was written"; return; }
+
+  if [ "$verify" = 1 ]; then
+    say "verifying..."
+    local want got; want=$(cat "$tmp/sum")
+    got=$(remote md5 "$blocks") || die "burned, but couldn't read it back to verify; eject, reinsert, and check it with: mediacap status"
+    [ "$got" = "$want" ] || die "VERIFY FAILED: the disc doesn't match what was sent (md5 $got vs $want)"
+    echo "burned and verified ($want)"
+  else
+    echo "burned (not verified)"
+  fi
+}
+
+cmd_blank() {
+  local full=""
+  while [ $# -gt 0 ]; do
+    case "$1" in --full) full=--full ;; -y|--yes) YES=1 ;; *) die "unknown blank option $1" ;; esac; shift
+  done
+  load_info
+  has_disc || die "no disc in the drive"
+  rewritable || die "a $(media_type) can't be erased"
+  confirm "Erase everything on the $(media_type)? This can't be undone." || die "cancelled"
+  remote blank $full && echo "erased"
+}
+
+cmd_mount() {
+  remote mount || die "mount failed (was setup run with --samba?)"
+  local h; h=$(real_hostname); h=${h:-$HOST}
+  echo "smb://$h/disc"
+  [ -z "${MEDIACAP_FAKE_REMOTE:-}" ] && open "smb://$h/disc"
+  return 0
+}
+
+usage() {
+  cat <<'EOF'
+mediacap: the laptop's DVD burner, from this Mac
+
+  mediacap host NAME          set the laptop's hostname or IP (or an ssh alias)
+  mediacap boot [--force]     after the laptop boots: rebuild its in-memory system and install the helper
+  mediacap card show|erase DEV SIZE|all   build the bootable mediacap menu card on a card in the laptop
+  mediacap setup [--samba]    install the helper on the laptop (--samba adds a Finder share)
+  mediacap check              make sure the laptop side is ready
+  mediacap status             what's in the drive
+  mediacap rip [FOLDER]       copy the disc here: audio CD -> FLAC tracks, anything else -> .iso
+        --image            make an .iso even from an audio/mixed CD
+        --rescue           keep going past bad sectors (filled with zeros)
+  mediacap batch [FOLDER]     keep going: rip each disc you put in, eject, wait for the next
+                         (no FOLDER: name the batch and pick a drive or network share,
+                         here or on the laptop's own keyboard)
+                           (audio gets MusicBrainz names)
+  mediacap burn ISO|FOLDER    burn an image, or a folder (built on the fly, no temp file)
+        --test             simulate without writing (CD-R, DVD-R only)
+        --no-verify        skip reading it back afterwards
+        --label NAME       disc name when burning a folder
+        -y                 don't ask first
+  mediacap blank [--full]     erase a rewritable disc
+  mediacap eject              eject the disc
+  mediacap mount / unmount    share the disc's files at smb://<macbook>/disc (needs setup --samba)
+  mediacap toc                xorriso's detailed table of contents
+EOF
+}
+
+cmd=${1:-help}; shift || true
+case "$cmd" in host|help|-h|--help|boot|card|"") ;; *) find_host 2222 ;; esac
+case "$cmd" in
+  host)    cmd_host "$@" ;;
+  boot)    cmd_boot "$@" ;;
+  card)    cmd_card "$@" ;;
+  setup)   cmd_setup "$@" ;;
+  check)   cmd_check ;;
+  status|info) cmd_status ;;
+  rip)     cmd_rip "$@" ;;
+  batch)   cmd_batch "$@" ;;
+  burn)    cmd_burn "$@" ;;
+  blank|erase) cmd_blank "$@" ;;
+  eject)   remote eject ;;
+  mount)   cmd_mount ;;
+  unmount|umount) remote unmount ;;
+  toc)     remote toc ;;
+  help|-h|--help) usage ;;
+  *) usage >&2; exit 2 ;;
+esac

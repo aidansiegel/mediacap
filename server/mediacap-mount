@@ -1,0 +1,20 @@
+#!/bin/bash
+# mediacap-mount: root helper (allowed via sudoers) that mounts the disc read-only
+# at /srv/disc, which Samba shares as smb://<host>/disc.
+set -e
+DEV=/dev/sr0
+MNT=/srv/disc
+case "${1:-}" in
+  mount)
+    mkdir -p "$MNT"
+    mountpoint -q "$MNT" && { echo "already mounted"; exit 0; }
+    mount -o ro "$DEV" "$MNT"
+    echo "mounted"
+    ;;
+  unmount)
+    mountpoint -q "$MNT" || { echo "not mounted"; exit 0; }
+    umount "$MNT"
+    echo "unmounted"
+    ;;
+  *) echo "usage: mediacap-mount mount|unmount" >&2; exit 2 ;;
+esac

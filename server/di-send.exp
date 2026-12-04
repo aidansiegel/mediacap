@@ -1,0 +1,22 @@
+# usage: DI_HOST=ip DI_KEY=keyfile expect di-send.exp BASE64TEXT REMOTEPATH  (writes a file in the installer)
+set timeout 60
+set b64 [lindex $argv 0]
+set dst [lindex $argv 1]
+log_user 0
+spawn ssh -tt -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o IdentitiesOnly=yes -i $env(DI_KEY) installer@$env(DI_HOST)
+after 4000
+send -- "\0012"
+after 1200
+send -- "clear; : > $dst.b64\r"
+after 300
+for {set i 0} {$i < [string length $b64]} {incr i 300} {
+  send -- "echo [string range $b64 $i [expr {$i+299}]] >> $dst.b64\r"
+  after 120
+}
+send -- "base64 -d $dst.b64 > $dst && echo ==SUM\"\" \$(md5sum $dst)\r"
+log_user 1
+expect -re "==SUM \[0-9a-f\]+"
+after 300
+log_user 0
+send -- "\001d"
+expect eof

@@ -1,0 +1,250 @@
+#!/bin/bash
+# mediacap-remote: runs on the Debian laptop. The Mac's `mediacap` command calls it over SSH.
+# Disc data goes over stdin/stdout; messages go to stderr.
+set -o pipefail
+PATH="$PATH:/usr/sbin:/sbin"   # isosize, blockdev live here; not on a normal user's PATH
+
+DEV=${MEDIACAP_DEV:-/dev/sr0}
+XDEV=${MEDIACAP_XDEV:-$DEV}            # what xorriso is told to open (tests use stdio:FILE)
+MNT=${MEDIACAP_MNT:-/srv/disc}
+LOCK=${MEDIACAP_LOCK:-/run/lock/mediacap.lock}
+VERSION=1
+
+die() { echo "mediacap-remote: $*" >&2; exit 1; }
+
+lock() {
+  [ -w "$(dirname "$LOCK")" ] || LOCK=/tmp/mediacap.lock
+  exec 9>"$LOCK"
+  flock -n 9 || die "the drive is busy with another mediacap job"
+}
+
+# Drive and media properties as KEY=VALUE lines. Asks the drive directly with cdrom_id
+# when it's there (current even without udev events, e.g. on the laptop's RAM system),
+# otherwise uses udev's database.
+CDROM_ID=$(ls /usr/lib/udev/cdrom_id /lib/udev/cdrom_id 2>/dev/null | head -n1)
+props() {
+  local sysdev=/sys/block/${DEV##*/}/device
+  if [ -n "$CDROM_ID" ] && [ -b "$DEV" ]; then
+    [ -r "$sysdev/vendor" ] && echo "ID_VENDOR=$(tr -s ' ' < "$sysdev/vendor" | sed 's/ *$//')"
+    [ -r "$sysdev/model" ]  && echo "ID_MODEL=$(tr -s ' ' < "$sysdev/model" | sed 's/ *$//')"
+    "$CDROM_ID" "$DEV" 2>/dev/null | grep -E '^ID_CDROM_MEDIA[A-Z0-9_]*='
+  else
+    udevadm info --query=property --name="$DEV" 2>/dev/null \
+      | grep -E '^(ID_VENDOR|ID_MODEL|ID_REVISION|ID_CDROM_MEDIA[A-Z0-9_]*)='
+  fi
+}
+
+prop() { props | sed -n "s/^$1=//p" | head -n1; }
+
+# ISO image size in 2048-byte blocks.
+# Image size in 2048-byte blocks. The ISO's own size only covers the first session, so on
+# write-once discs (CD-R, DVD±R, pressed) use the drive's written capacity when it's bigger:
+# that takes in every session of a multi-session CD-R. Rewritables report their whole
+# capacity, so there the filesystem size is the right answer.
+blocks() {
+  local iso cap
+  iso=$(isosize -d 2048 "$DEV" 2>/dev/null); iso=${iso:-0}
+  cap=$(( $(blockdev --getsize64 "$DEV" 2>/dev/null || echo 0) / 2048 ))
+  if grep -q -E '^ID_CDROM_MEDIA_[A-Z_]*RW[A-Z_]*=1|^ID_CDROM_MEDIA_DVD_RAM=1' <<< "$(props)"; then
+    [ "$iso" -gt 0 ] && echo "$iso" || echo "$cap"
+  else
+    [ "$cap" -gt "$iso" ] && echo "$cap" || echo "$iso"
+  fi
+}
+
+cmd=${1:-}; shift || true
+case "$cmd" in
+  version) echo "$VERSION" ;;
+
+  check)
+    ok=1
+    for t in xorriso cdparanoia udevadm isosize blockdev eject dd md5sum flock; do
+      if command -v "$t" >/dev/null 2>&1; then echo "tool $t ok"; else echo "tool $t MISSING"; ok=0; fi
+    done
+    if [ -e "$DEV" ]; then echo "device $DEV present"; else echo "device $DEV MISSING"; ok=0; fi
+    if [ -r "$DEV" ]; then echo "device readable"; else echo "device NOT readable (is $(id -un) in the cdrom group? log in again after setup)"; ok=0; fi
+    [ "$ok" = 1 ] && echo "ready" || { echo "not ready"; exit 1; }
+    ;;
+
+  info)
+    props
+    echo "MEDIACAP_LABEL=$(blkid -o value -s LABEL "$DEV" 2>/dev/null)"
+    if [ "$(prop ID_CDROM_MEDIA)" = 1 ] && [ "$(prop ID_CDROM_MEDIA_STATE)" != blank ]; then
+      echo "MEDIACAP_BLOCKS=$(blocks)"
+    fi
+    if mountpoint -q "$MNT" 2>/dev/null; then echo "MEDIACAP_MOUNTED=1"; fi
+    ;;
+
+  toc) lock; xorriso -outdev "$XDEV" -toc 2>&1 ;;
+
+  space)                 # writable blocks on the inserted disc (empty if unknown)
+    lock
+    xorriso -outdev "$XDEV" -tell_media_space 2>&1 \
+      | sed -n 's/.*[Mm]edia space *: *\([0-9][0-9]*\)s.*/\1/p' | head -n1
+    ;;
+
+  read-image)            # [--rescue]  disc image to stdout. Exit 3 = unreadable sectors.
+    lock
+    n=$(blocks); [ "$n" -gt 0 ] || die "no readable data on the disc"
+    echo "reading $n blocks ($(( n * 2048 / 1048576 )) MB)" >&2
+    err=$(mktemp) || exit 1
+    if [ "${1:-}" = --external ]; then
+      # A disc the built-in reader can't read (see `protection`): hand it to an external
+      # reader if one is installed: mediacap-reader DEVICE BLOCKS, given the disc's file list
+      # (discmap.py format) on stdin, writing the image to stdout.
+      rm -f "$err"
+      if [ -n "${MEDIACAP_TEST_EXTERNAL:-}" ]; then cat >/dev/null; head -c $(( n * 2048 )) "$DEV"; exit 0; fi   # tests
+      command -v mediacap-reader >/dev/null || die "no external reader installed"
+      exec mediacap-reader "$DEV" "$n"
+    fi
+    if [ "${1:-}" = --rescue ]; then
+      # Keep going past bad sectors, writing zeros in their place, and say which ones they
+      # were ("bad lbas: 100-120,130") so the Mac can name the files they hit. Reads 32
+      # sectors at a time; a chunk that fails is retried sector by sector (two tries each).
+      rm -f "$err"
+      exec python3 -c '
+import os, sys
+dev, n = sys.argv[1], int(sys.argv[2])
+test = [tuple(int(x) for x in r.split("-")) for r in os.environ.get("MEDIACAP_TEST_BAD", "").split(",") if r]
+fd = os.open(dev, os.O_RDONLY)
+out, bad, lba = sys.stdout.buffer, [], 0
+def read(l, k):
+    if any(a <= l + k - 1 and l <= b for a, b in test):
+        raise OSError("test bad sector")
+    os.lseek(fd, l * 2048, 0)
+    d = b""
+    while len(d) < k * 2048:
+        c = os.read(fd, k * 2048 - len(d))
+        if not c:
+            raise OSError("short read")
+        d += c
+    return d
+while lba < n:
+    k = min(32, n - lba)
+    try:
+        out.write(read(lba, k))
+    except OSError:
+        for l in range(lba, lba + k):
+            for _ in range(2):
+                try:
+                    out.write(read(l, 1)); break
+                except OSError:
+                    pass
+            else:
+                out.write(bytes(2048)); bad.append(l)
+    lba += k
+out.flush()
+ranges = []
+for l in bad:
+    if ranges and ranges[-1][1] == l - 1:
+        ranges[-1][1] = l
+    else:
+        ranges.append([l, l])
+sys.stderr.write("rescue: %d unreadable sectors filled with zeros\n" % len(bad))
+if ranges:
+    sys.stderr.write("bad lbas: %s\n" % ",".join("%d-%d" % tuple(r) if r[0] != r[1] else str(r[0]) for r in ranges))
+' "$DEV" "$n"
+    fi
+    if dd if="$DEV" bs=2048 count="$n" status=noxfer 2>"$err"; then rm -f "$err"; exit 0; fi
+    got=$(sed -n 's/^\([0-9]*\)+[0-9]* records in$/\1/p' "$err" | tail -n1); got=${got:-0}
+    rm -f "$err"
+    # CD-Rs burned track-at-once end in a couple of unreadable run-out sectors; that's normal.
+    if [ $(( n - got )) -le 8 ]; then
+      head -c $(( (n - got) * 2048 )) /dev/zero
+      echo "note: last $(( n - got )) sectors unreadable (normal run-out on a CD-R); padded" >&2
+      exit 0
+    fi
+    echo "read error at sector $got of $n" >&2
+    exit 3
+    ;;
+
+  protection)            # MEDIACAP_PROTECTED=1 if the drive reports a copy-protection system on the
+    lock                 # disc, else 0; MEDIACAP_EXTERNAL=1 if an external reader (mediacap-reader) is installed
+    [ -n "${MEDIACAP_TEST_PROTECTION:-}" ] && { printf '%b\n' "$MEDIACAP_TEST_PROTECTION"; exit 0; }   # tests
+    python3 -c '
+import fcntl, os, stat, sys
+dev, prot = sys.argv[1], 0
+# The drive reports the disc copyright information (Linux DVD_READ_STRUCT, copyright
+# structure); byte 2 is the protection system type, 0 = none. Only real drives answer.
+if stat.S_ISBLK(os.stat(dev).st_mode):
+    try:
+        fd = os.open(dev, os.O_RDONLY | os.O_NONBLOCK)
+        buf = bytearray(2100); buf[0] = 1           # DVD_STRUCT_COPYRIGHT, layer 0
+        fcntl.ioctl(fd, 0x5390, buf, True)          # DVD_READ_STRUCT
+        os.close(fd)
+        prot = 1 if buf[2] != 0 else 0
+    except OSError:
+        pass
+print("MEDIACAP_PROTECTED=%d" % prot)
+' "$DEV" 2>/dev/null
+    if command -v mediacap-reader >/dev/null; then echo "MEDIACAP_EXTERNAL=1"; else echo "MEDIACAP_EXTERNAL=0"; fi
+    ;;
+
+  filemap)               # where each file on a data disc sits (directory only, no contents):
+    lock                 # xorriso "File data lba: extent, start, blocks, size, 'path'" lines
+    xorriso -indev "$XDEV" -find / -type f -exec report_lba -- 2>/dev/null | grep '^File data lba:'
+    ;;
+
+  tracks)                # audio track numbers, one per line
+    lock
+    cdparanoia -d "$DEV" -Q 2>&1 | sed -n 's/^ *\([0-9][0-9]*\)\. .*/\1/p'
+    ;;
+
+  cdtoc)                 # "TRACK START LENGTH" in sectors, per audio track
+    lock
+    cdparanoia -d "$DEV" -Q 2>&1 | sed -n 's/^ *\([0-9][0-9]*\)\. *\([0-9][0-9]*\) *\[[^]]*\] *\([0-9][0-9]*\) .*/\1 \3 \2/p'
+    ;;
+
+  discid)                # MusicBrainz disc id + TOC from libdiscid, as JSON (empty if unavailable)
+    lock
+    python3 -c 'import json, libdiscid; d = libdiscid.read("'"$DEV"'", features=libdiscid.FEATURE_READ); print(json.dumps({"id": d.id, "toc": d.toc}))' 2>/dev/null || true
+    ;;
+
+  read-track)            # N   WAV of one audio track to stdout
+    lock
+    case "${1:-}" in ''|*[!0-9]*) die "read-track needs a track number" ;; esac
+    cdparanoia -d "$DEV" -q -w "$1" -
+    ;;
+
+  burn)                  # [--tsize BLOCKS] [--test] [--blank]   image on stdin
+    lock
+    args=(-v "dev=$XDEV" fs=64m -waiti)
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --tsize) args+=("tsize=${2}s"); shift ;;
+        --test)  args+=(-dummy) ;;
+        --blank) args+=(blank=as_needed) ;;
+        *) die "unknown burn option $1" ;;
+      esac
+      shift
+    done
+    xorriso -as cdrecord "${args[@]}" - >&2
+    ;;
+
+  md5)                   # BLOCKS   md5 of the first BLOCKS blocks of the disc
+    lock
+    case "${1:-}" in ''|*[!0-9]*) die "md5 needs a block count" ;; esac
+    sum=$(dd if="$DEV" bs=2048 count="$1" iflag=fullblock status=none | md5sum) \
+      || die "could not read the whole burned area back (the drive may need the disc reinserted)"
+    echo "${sum%% *}"
+    ;;
+
+  blank)                 # [--full]
+    lock
+    mode=as_needed; [ "${1:-}" = --full ] && mode=all
+    xorriso -outdev "$XDEV" -blank "$mode" >&2
+    ;;
+
+  eject) eject "$DEV" ;;
+
+  screen)                # show the Mac's progress on this laptop's own display (stdin: mediacap-screen lines)
+    [ -n "${MEDIACAP_SCREEN_CMD:-}" ] && exec sh -c "$MEDIACAP_SCREEN_CMD"     # tests
+    for s in /usr/local/sbin/mediacap-screen /usr/local/bin/mediacap-screen; do [ -x "$s" ] && exec sudo -n "$s"; done
+    cat >/dev/null       # no screen helper here: just swallow the stream
+    ;;
+
+  mount)   sudo -n /usr/local/sbin/mediacap-mount mount ;;
+  unmount) sudo -n /usr/local/sbin/mediacap-mount unmount ;;
+
+  *) die "unknown command '${cmd}' (version, check, info, toc, protection, filemap, read-image, tracks, read-track, burn, md5, blank, eject, screen, mount, unmount)" ;;
+esac

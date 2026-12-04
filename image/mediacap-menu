@@ -1,0 +1,154 @@
+#!/bin/bash
+# mediacap-menu: the full-screen menu on the laptop's own display (tty1, auto-login).
+# Arrow keys + Enter, or the item's number. Everything here also works from the Mac with `mediacap`.
+set -o pipefail
+RIPS=/srv/rips
+TITLE="mediacap  ·  CD & DVD station"
+
+conf_file() { mountpoint -q "$RIPS" && echo "$RIPS/mediacap.conf" || echo "$HOME/mediacap.conf"; }
+load_conf() {
+  SAVE_TO_CARD=1; SAVE_TO_USB=0; SAVE_TO_MAC=0; LOOKUP=1; MAC_TARGET=""
+  # shellcheck disable=SC1090
+  [ -r "$(conf_file)" ] && . "$(conf_file)"
+}
+save_conf() {
+  cat > "$(conf_file)" <<EOF
+# mediacap settings (also editable from a Mac: this file is on the card's RIPS drive)
+SAVE_TO_CARD=$SAVE_TO_CARD
+SAVE_TO_USB=$SAVE_TO_USB
+SAVE_TO_MAC=$SAVE_TO_MAC
+LOOKUP=$LOOKUP
+MAC_TARGET="$MAC_TARGET"
+EOF
+}
+
+ip_addr() { ip -4 -o addr show scope global 2>/dev/null | awk '{sub("/.*","",$4); print $4}' | head -n1; }
+wifi_name() { nmcli -t -f active,ssid dev wifi 2>/dev/null | awk -F: '$1=="yes"{print $2; exit}'; }
+card_free() { mountpoint -q "$RIPS" && df -h --output=avail "$RIPS" | tail -n1 | tr -d ' '; }
+
+where_line() {
+  local w=()
+  [ "$SAVE_TO_CARD" = 1 ] && w+=("card${RIPS_FREE:+ ($RIPS_FREE free)}")
+  [ "$SAVE_TO_USB" = 1 ] && w+=("USB drive")
+  [ "$SAVE_TO_MAC" = 1 ] && w+=("Mac")
+  [ ${#w[@]} -eq 0 ] && w=("nowhere! choose in Settings")
+  local IFS=,; echo "${w[*]}" | sed 's/,/ + /g'
+}
+
+run_shown() {  # run a command full-screen, then wait for Enter
+  clear
+  printf '\e[1m%s\e[0m\n\n' "$1"; shift
+  "$@"
+  local rc=$?
+  echo
+  case "$rc" in
+    0) printf '\e[32mDone.\e[0m ' ;;
+    130) printf '\e[33mStopped.\e[0m ' ;;
+    *) printf '\e[31mThat didn'"'"'t work (see above).\e[0m ' ;;
+  esac
+  read -r -p "Press Enter to go back to the menu." _
+}
+
+network_screen() {
+  local ip; ip=$(ip_addr)
+  local wifi; wifi=$(wifi_name)
+  dialog --title "Network" --msgbox "\
+Address:   ${ip:-not connected}
+Name:      mediacap.local
+Wi-Fi:     ${wifi:-not connected (Ethernet or none)}
+
+From a Mac:
+  Rips share:   smb://${ip:-mediacap.local}/rips
+                (Finder > Go > Connect to Server)
+  Remote drive: mediacap status   (the mediacap command on the Mac)
+  Shell:        ssh -p 2222 rip@${ip:-mediacap.local}" 16 64
+}
+
+settings_screen() {
+  load_conf
+  local choice
+  choice=$(dialog --title "Where rips go" --checklist \
+    "Pick one or more (Space to tick, Enter to save).\nAudio CDs go in Rips/Artist/Album, data discs in Images/." 15 66 4 \
+    card "This card's RIPS drive${RIPS_FREE:+ ($RIPS_FREE free)}" "$([ "$SAVE_TO_CARD" = 1 ] && echo on || echo off)" \
+    usb  "A USB drive plugged into this laptop" "$([ "$SAVE_TO_USB" = 1 ] && echo on || echo off)" \
+    mac  "The Mac over the network${MAC_TARGET:+ (paired)}" "$([ "$SAVE_TO_MAC" = 1 ] && echo on || echo off)" \
+    lookup "Look up album and song names online" "$([ "$LOOKUP" = 1 ] && echo on || echo off)" \
+    3>&1 1>&2 2>&3) || return
+  SAVE_TO_CARD=0; SAVE_TO_USB=0; SAVE_TO_MAC=0; LOOKUP=0
+  for c in $choice; do
+    case "$c" in card) SAVE_TO_CARD=1 ;; usb) SAVE_TO_USB=1 ;; mac) SAVE_TO_MAC=1 ;; lookup) LOOKUP=1 ;; esac
+  done
+  if [ "$SAVE_TO_MAC" = 1 ] && [ -z "$MAC_TARGET" ]; then
+    dialog --title "Mac not paired yet" --msgbox "\
+To send rips to the Mac, pair it once: on the Mac, run
+
+    mediacap pair
+
+It sets up a folder and a key, and saves the details on this card." 11 64
+  fi
+  save_conf
+}
+
+wifi_screen() { clear; nmtui-connect; }
+
+burn_screen() {
+  local dir=$RIPS/Burn items=() f
+  mountpoint -q "$RIPS" || { dialog --msgbox "The card's RIPS drive isn't available." 6 50; return; }
+  mkdir -p "$dir"
+  while IFS= read -r f; do items+=("$f" ""); done < <(cd "$dir" && ls -1 | head -n 40)
+  if [ ${#items[@]} -eq 0 ]; then
+    dialog --title "Burn" --msgbox "\
+Nothing to burn yet.
+
+Put an .iso file or a folder in the Burn folder on the card's
+RIPS drive (from a Mac, or a USB drive), then come back here." 11 66
+    return
+  fi
+  local pick
+  pick=$(dialog --title "Burn from the card" --menu "Put a blank disc in, then pick what to burn:" 18 66 10 "${items[@]}" 3>&1 1>&2 2>&3) || return
+  dialog --title "Burn" --yesno "Burn \"$pick\" to the disc in the drive?\n\nWrite-once discs can't be undone." 9 60 || return
+  run_shown "Burning $pick" mediacap-rip burn "$dir/$pick"
+}
+
+power_screen() {
+  local c
+  c=$(dialog --title "Power" --menu "" 11 40 3 off "Shut down" reboot "Restart" shell "Exit to a shell" 3>&1 1>&2 2>&3) || return
+  case "$c" in
+    off) clear; echo "Shutting down..."; sudo systemctl poweroff ;;
+    reboot) clear; echo "Restarting..."; sudo systemctl reboot ;;
+    shell) clear; echo "Type 'exit' to get back to the menu."; bash -l --norc; ;;
+  esac
+}
+
+while true; do
+  load_conf
+  RIPS_FREE=$(card_free)
+  DISC=$(mediacap-rip disc 2>/dev/null || echo "Drive not found")
+  IP=$(ip_addr)
+  choice=$(dialog --no-cancel --title "$TITLE" --menu "\
+Disc:       $DISC
+Saving to:  $(where_line)
+Address:    ${IP:-not connected}   (mediacap.local)" 22 70 11 \
+    1 "Rip this disc        (audio CD -> FLAC, other -> image)" \
+    2 "Batch mode           (rip, eject, next... until stopped)" \
+    3 "Copy disc to image   (.iso, even for audio CDs)" \
+    4 "Burn from the card   (an .iso or folder in Burn/)" \
+    5 "Eject" \
+    6 "Where rips go        (card / USB drive / Mac)" \
+    7 "Network address      (and how to reach it from a Mac)" \
+    8 "Wi-Fi" \
+    9 "Refresh" \
+    0 "Shut down / Restart" \
+    3>&1 1>&2 2>&3)
+  case "$choice" in
+    1) run_shown "Ripping" mediacap-rip rip ;;
+    2) run_shown "Batch mode (Ctrl-C to stop; the disc in the drive is ejected)" mediacap-rip batch ;;
+    3) run_shown "Copying to an image" mediacap-rip rip --image ;;
+    4) burn_screen ;;
+    5) mediacap-remote eject >/dev/null 2>&1 ;;
+    6) settings_screen ;;
+    7) network_screen ;;
+    8) wifi_screen ;;
+    0) power_screen ;;
+  esac
+done

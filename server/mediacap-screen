@@ -1,0 +1,311 @@
+#!/usr/bin/python3 -I
+"""mediacap-screen: show the Mac's `mediacap` progress on the laptop's own display.
+
+Runs as root (mediacap-remote calls it through sudo). Reads lines on stdin from the Mac:
+  P<TAB>fraction<TAB>title<TAB>label<TAB>eta-seconds   the CD pie
+  L<TAB>text                                          a log line
+  A<TAB>ART2<TAB>palette<TAB>N<TAB>indices             this disc's album cover (coverart.py output)
+  M<TAB>total<TAB>summary<TAB>start:end:color,...       data disc: pie colored by file type
+  C                                                   new disc: clear the pie and log
+  F<TAB>id<TAB>text<TAB>prompt<TAB>default              ask for typed text on this keyboard
+  F<TAB>id<TAB>choice<TAB>prompt<TAB>default#<TAB>opt1<TAB>opt2...   pick one (arrows, Enter)
+  X                                                   the question was answered elsewhere
+  Q                                                   done: switch the display back
+Answers go back on stdout as "R<TAB>id<TAB>value" (for a choice, the option's number);
+the first key pressed on a question also sends "K<TAB>id" (someone's typing: no timeout).
+Draws on virtual console 8 (no login prompt ever starts there) and switches the display
+to it; on Q or end of input, switches back to whatever was showing before.
+
+  mediacap-screen [--tty /dev/tty8] [--size ROWSxCOLS] [--no-switch]   (the options are for tests)
+"""
+import fcntl, os, select, struct, sys, termios
+
+_here = os.path.dirname(os.path.realpath(__file__))
+sys.path[:0] = [_here, os.path.dirname(_here), "/usr/local/bin"]   # the laptop: /usr/local/bin
+import cdprogress  # noqa: E402
+
+VT_GETSTATE, VT_ACTIVATE = 0x5603, 0x5606
+# VGA text mode only has the CP437 characters; swap the common typographic ones.
+PLAIN = str.maketrans({"’": "'", "‘": "'", "“": '"', "”": '"',
+                       "–": "-", "—": "-", "…": "...", "·": "-"})
+
+
+def opts(argv):
+    o = {"tty": "/dev/tty8", "size": None, "switch": True}
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--tty": o["tty"] = argv[i + 1]; i += 1
+        elif a == "--size": o["size"] = tuple(int(x) for x in argv[i + 1].split("x")); i += 1
+        elif a == "--no-switch": o["switch"] = False
+        i += 1
+    return o
+
+
+class Screen:
+    def __init__(self, o):
+        if o["tty"].startswith("/dev/"):
+            self.fd = os.open(o["tty"], os.O_RDWR | os.O_NOCTTY)
+        else:                                     # tests: draw into a plain file
+            self.fd = os.open(o["tty"], os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+        self.fixed = o["size"]
+        self.rows, self.cols = self.fixed or self.winsize()
+        self.prev = None
+        if o["switch"]:
+            try:
+                self.prev = struct.unpack("HHH", fcntl.ioctl(self.fd, VT_GETSTATE, b"\0" * 6))[0]
+                vt = int("".join(ch for ch in o["tty"] if ch.isdigit()) or 8)
+                if vt != self.prev:
+                    fcntl.ioctl(self.fd, VT_ACTIVATE, vt)
+            except OSError:
+                self.prev = None
+        self.pie = (0.0, "", "", None)
+        self.log = []
+        self.form = None                          # the question being asked, if any
+        self.keys = b""
+        self.tty_attrs = None
+        if o["tty"].startswith("/dev/"):          # read this laptop's keyboard, key by key
+            try:
+                self.tty_attrs = termios.tcgetattr(self.fd)
+                raw = termios.tcgetattr(self.fd)
+                raw[3] &= ~(termios.ICANON | termios.ECHO | termios.ISIG)
+                raw[6][termios.VMIN], raw[6][termios.VTIME] = 0, 0
+                termios.tcsetattr(self.fd, termios.TCSANOW, raw)
+                termios.tcflush(self.fd, termios.TCIFLUSH)
+            except termios.error:
+                self.tty_attrs = None
+        # UTF-8 on, cursor off, no screen blanking or powerdown, clear.
+        self.write("\033%G\033[?25l\033[9;0]\033[14;0]\033[0m\033[2J")
+
+    def winsize(self):
+        try:
+            r, c = struct.unpack("HHHH", fcntl.ioctl(self.fd, termios.TIOCGWINSZ, b"\0" * 8))[:2]
+            if r and c:
+                return r, c
+        except OSError:
+            pass
+        return 25, 80
+
+    def write(self, s):
+        try:
+            os.write(self.fd, s.encode("utf-8", "replace"))
+        except OSError:
+            pass
+
+    def fit(self, s, width):
+        s = s.translate(PLAIN)
+        return s if len(s) <= width else s[: max(0, width - 3)] + "..."
+
+    def draw(self):
+        if not self.fixed:                        # a graphics driver loading changes the size
+            size = self.winsize()
+            if size != (self.rows, self.cols):
+                self.rows, self.cols = size
+                self.write("\033[0m\033[2J")
+        rows, cols = self.rows, self.cols
+        size = max(8, min(rows - 8, (cols - 2) // 2))
+        frac, title, label, eta = self.pie
+        buf = ["\033[0m"]
+        pad = " " * max(0, (cols - size * 2) // 2)
+        for y, line in enumerate(cdprogress.disc_cells(frac, size)):
+            buf.append("\033[%d;1H\033[2K%s%s" % (y + 1, pad, line))
+        w = cols - 1                              # never touch the last column: no scrolling
+        pct = "%d%%" % int(frac * 100 + 0.0001)
+        t = self.fit(title, w - len(pct) - 3)
+        line1 = pct + ("   " + t if t else "")
+        etas = cdprogress.fmt_eta(eta)
+        line2 = self.fit(label + ("   " + etas if etas else ""), w)
+        for row, text, bold in ((size + 1, line1, len(pct)), (size + 2, line2, 0)):
+            x = max(0, (w - len(text)) // 2)
+            body = ("\033[1m%s\033[0m%s" % (text[:bold], text[bold:])) if bold else text
+            buf.append("\033[%d;1H\033[2K%s%s" % (row, " " * x, body))
+        first = size + 4
+        if self.form:
+            first = self.draw_form(buf, first, w)
+        room = max(0, rows - first + 1)
+        shown = self.log[-room:] if room else []
+        for i in range(room):
+            text = self.fit(shown[i], w) if i < len(shown) else ""
+            buf.append("\033[%d;1H\033[2K\033[37m%s\033[0m" % (first + i, text))
+        self.write("".join(buf))
+
+    def draw_form(self, buf, row, w):
+        """The question under the disc; returns the first row left for the log."""
+        f = self.form
+        buf.append("\033[%d;1H\033[2K" % row)
+        buf.append("\033[%d;1H\033[2K  \033[1;93m%s\033[0m" % (row + 1, self.fit(f["prompt"], w - 2)))
+        row += 2
+        if f["kind"] == "text":
+            box = self.fit(f["value"], w - 8)
+            buf.append("\033[%d;1H\033[2K  \033[7m %s_ \033[0m" % (row, box))
+            hint = "Enter keeps this name, or type a new one." if f.get("fresh") else "Type, then Enter. (Backspace fixes.)"
+            buf.append("\033[%d;1H\033[2K  \033[37m%s\033[0m" % (row + 1, hint))
+            return row + 3
+        for i, opt in enumerate(f["opts"]):
+            mark = "\033[7m > %s \033[0m" if i == f["sel"] else "   %s "
+            buf.append("\033[%d;1H\033[2K  " % row + mark % self.fit("%d  %s" % (i + 1, opt), w - 8))
+            row += 1
+        buf.append("\033[%d;1H\033[2K  \033[37mUp/Down (or a number), then Enter.\033[0m" % row)
+        return row + 2
+
+    def ask(self, f):
+        fid, kind, prompt = f[1], f[2], f[3]
+        default = f[4] if len(f) > 4 else ""
+        if kind == "choice":
+            opts = f[5:]
+            sel = int(default) if default.isdigit() and int(default) < len(opts) else 0
+            self.form = {"id": fid, "kind": "choice", "prompt": prompt, "opts": opts, "sel": sel}
+        else:
+            self.form = {"id": fid, "kind": "text", "prompt": prompt, "value": default, "fresh": True}
+        self.write("\033[0m\033[2J")
+
+    def answer(self, value):
+        try:
+            os.write(1, ("R\t%s\t%s\n" % (self.form["id"], value)).encode("utf-8"))
+        except OSError:
+            pass
+        self.form = None
+        self.write("\033[0m\033[2J")
+
+    def key(self):
+        """Read waiting keys; returns True if the screen needs redrawing."""
+        try:
+            self.keys += os.read(self.fd, 64)
+        except OSError:
+            return False
+        if not self.form:
+            self.keys = b""                       # nothing asked: ignore stray keys
+            return False
+        f, changed = self.form, False
+        while self.keys:
+            k = self.keys
+            if k.startswith(b"\x1b["):           # arrows: ESC [ A / ESC [ B
+                if len(k) < 3:
+                    break
+                if f["kind"] == "choice" and k[2:3] in (b"A", b"B"):
+                    f["sel"] = (f["sel"] + (1 if k[2:3] == b"B" else -1)) % len(f["opts"])
+                self.keys = k[3:]
+                changed = True
+                continue
+            c, self.keys = k[:1], k[1:]
+            if not f.get("typing") and c not in (b"\r", b"\n"):
+                f["typing"] = True                # tell the Mac: someone's here, stop any countdown
+                f["prompt"] = f["prompt"].split(" (goes ahead in")[0]
+                try:
+                    os.write(1, ("K\t%s\n" % f["id"]).encode("utf-8"))
+                except OSError:
+                    pass
+            if c in (b"\r", b"\n"):
+                self.answer(str(f["sel"]) if f["kind"] == "choice" else f["value"].strip())
+                return True
+            if f["kind"] == "text":
+                if f.pop("fresh", False) and 32 <= c[0] < 127:
+                    f["value"] = ""                 # typing replaces the suggested name
+                if c in (b"\x7f", b"\x08"):
+                    f["value"] = f["value"][:-1]
+                elif c == b"\x15":                 # Ctrl-U: clear
+                    f["value"] = ""
+                elif 32 <= c[0] < 127 and len(f["value"]) < 80:
+                    f["value"] += c.decode()
+            elif c.isdigit() and 1 <= int(c) <= len(f["opts"]):
+                f["sel"] = int(c) - 1
+            changed = True
+        return changed
+
+    def set_art(self, art):
+        """Load the cover's colors into console color slots 1-6 and 9-14 (the console can't
+        do true color), or put the standard colors back."""
+        cdprogress.ART, cdprogress.ART_MODE = art, "slots"
+        if not art:
+            self.write("\033]R")
+            return
+        for code, rgb in zip(cdprogress.SLOT_CODES, art["pal"]):
+            slot = code - 30 if code < 90 else code - 90 + 8
+            self.write("\033]P%x%02x%02x%02x" % ((slot,) + tuple(rgb)))
+
+    def close(self):
+        if self.tty_attrs:
+            try:
+                termios.tcsetattr(self.fd, termios.TCSANOW, self.tty_attrs)
+            except termios.error:
+                pass
+        self.write("\033]R\033[0m\033[2J\033[1;1H\033[?25h")
+        if self.prev:
+            try:
+                fcntl.ioctl(self.fd, VT_ACTIVATE, self.prev)
+            except OSError:
+                pass
+        os.close(self.fd)
+
+
+def main():
+    s = Screen(opts(sys.argv[1:]))
+    s.draw()
+    inbuf = b""
+    try:
+        while True:
+            watch = [0] + ([s.fd] if s.tty_attrs else [])
+            ready = select.select(watch, [], [], 1.0)[0]
+            if s.fd in ready and s.key():
+                s.draw()
+            if 0 not in ready:
+                continue
+            chunk = os.read(0, 65536)
+            if not chunk:
+                break                             # the Mac closed the stream
+            inbuf += chunk
+            lines = inbuf.split(b"\n")
+            inbuf = lines.pop()
+            stop = False
+            for raw in lines:
+                if handle(s, raw):
+                    stop = True
+                    break
+            if stop:
+                break
+    except KeyboardInterrupt:
+        pass
+    finally:
+        s.close()
+
+
+def handle(s, raw):
+    """One line from the Mac; returns True to quit."""
+    f = raw.decode("utf-8", "replace").rstrip("\r\n").split("\t")
+    kind = f[0]
+    if kind == "P" and len(f) >= 4:
+        try:
+            frac = max(0.0, min(1.0, float(f[1])))
+        except ValueError:
+            return False
+        eta = int(f[4]) if len(f) > 4 and f[4].isdigit() else None
+        s.pie = (frac, f[2], f[3], eta)
+    elif kind == "L":
+        s.log.append("\t".join(f[1:]))
+        del s.log[:-50]
+    elif kind == "A":                   # this disc's album cover, in its own colors
+        s.set_art(cdprogress.parse_art("\n".join(f[1:])))
+    elif kind == "M" and len(f) >= 4:   # data disc: colors by file type
+        cdprogress.set_runs(f[1], f[3])
+        cdprogress.SLOTS = True
+        for code, rgb in cdprogress.CUSTOM.items():   # e.g. purple for video, in slot 5
+            s.write("\033]P%x%02x%02x%02x" % ((code - 30 if code < 90 else code - 82,) + rgb))
+    elif kind == "C":
+        s.pie, s.log = (0.0, "", "", None), []
+        s.set_art(None)                 # also puts the console's standard colors back
+        cdprogress.MAP = None
+    elif kind == "F" and len(f) >= 4:   # ask a question on this keyboard
+        s.ask(f)
+    elif kind == "X":                   # answered on the Mac instead
+        s.form = None
+        s.write("\033[0m\033[2J")
+    elif kind == "Q":
+        return True
+    else:
+        return False
+    s.draw()
+    return False
+
+
+if __name__ == "__main__":
+    main()

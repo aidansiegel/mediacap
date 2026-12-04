@@ -1,0 +1,238 @@
+#!/bin/bash
+# mediacap-rip: the rip engine on the mediacap card system (runs on the laptop itself).
+#   mediacap-rip disc            what's in the drive, one line
+#   mediacap-rip rip [--image]   rip the disc: audio CD -> FLAC (MusicBrainz names), else -> .iso
+#   mediacap-rip batch           rip, eject, wait for the next disc, until Ctrl-C
+#   mediacap-rip burn PATH       burn an .iso or a folder to the blank disc in the drive
+#   mediacap-rip targets         where rips will be saved, one per line
+# Settings live in mediacap.conf on the card's RIPS partition (editable from a Mac).
+set -o pipefail
+PATH="$PATH:/usr/sbin:/sbin"
+RIPS=/srv/rips
+CONF=$RIPS/mediacap.conf; [ -d "$RIPS" ] && mountpoint -q "$RIPS" || CONF=$HOME/mediacap.conf
+STAGE=/tmp/mediacap-stage
+
+SAVE_TO_CARD=1; SAVE_TO_USB=0; SAVE_TO_MAC=0; LOOKUP=1
+MAC_TARGET=""   # e.g. you@your-mac.local:/Volumes/Music/CD\ rips
+# shellcheck disable=SC1090
+[ -r "$CONF" ] && . "$CONF"
+
+say()  { printf '%s\n' "$*"; }
+die()  { printf 'mediacap: %s\n' "$*" >&2; exit 1; }
+remote() { mediacap-remote "$@"; }   # same helper the Mac uses over SSH
+get() { printf '%s\n' "$INFO" | sed -n "s/^$1=//p" | head -n1; }
+load_info() { INFO=$(remote info) || die "can't talk to the drive"; }
+has_disc() { [ "$(get ID_CDROM_MEDIA)" = 1 ]; }
+prog() { python3 -I /usr/local/bin/cdprogress.py "$@"; }
+
+fs_name() { printf '%s' "$1" | tr '/:' '--' | sed 's/^[. ]*//; s/[. ]*$//' | cut -c1-120; }
+jq_get() { python3 -I -c 'import json,sys; d=json.load(sys.stdin); v=eval(sys.argv[1],{"d":d}); print("" if v is None else v)' "$1"; }
+
+media_type() {
+  local t
+  t=$(printf '%s\n' "$INFO" | sed -n 's/^ID_CDROM_MEDIA_\([A-Z0-9_]*\)=1$/\1/p' \
+      | grep -v -E '^(STATE|SESSION|TRACK)' | awk '{print length($0), $0}' | sort -rn | head -n1 | cut -d' ' -f2)
+  case "$t" in '') echo disc ;; CD|DVD|BD) echo "$t-ROM" ;; *) echo "$t" | sed 's/_PLUS_/+/; s/_/-/g' ;; esac
+}
+
+usb_dir() {  # mount point of a USB drive that isn't this card, mounting it if needed
+  local card dev
+  card=$(findmnt -n -o SOURCE "$RIPS" 2>/dev/null | sed 's/[0-9]*$//; s/p$//')
+  dev=$(lsblk -rpno NAME,TRAN,TYPE,FSTYPE | awk '$3=="part" && $4!="" {print $1}' | while read -r p; do
+          parent=/dev/$(lsblk -no PKNAME "$p"); tran=$(lsblk -dno TRAN "$parent")
+          [ "$tran" = usb ] && [ "$parent" != "$card" ] && [ "$p" != "$(findmnt -n -o SOURCE /run/live/medium 2>/dev/null)" ] && echo "$p"
+        done | head -n1)
+  [ -n "$dev" ] || return 1
+  local mp; mp=$(findmnt -n -o TARGET "$dev" | head -n1)
+  if [ -z "$mp" ]; then
+    mp=/media/usb; sudo mkdir -p "$mp"
+    sudo mount -o uid="$(id -u)",gid="$(id -g)" "$dev" "$mp" 2>/dev/null || sudo mount "$dev" "$mp" || return 1
+  fi
+  echo "$mp"
+}
+
+targets() {  # "KIND PATH" lines for the enabled, reachable destinations
+  [ "$SAVE_TO_CARD" = 1 ] && mountpoint -q "$RIPS" && echo "card $RIPS"
+  if [ "$SAVE_TO_USB" = 1 ]; then local u; u=$(usb_dir) && echo "usb $u"; fi
+  [ "$SAVE_TO_MAC" = 1 ] && [ -n "$MAC_TARGET" ] && echo "mac $MAC_TARGET"
+  return 0
+}
+
+primary_dir() {  # where the rip is written first (local disk); others get a copy
+  local kind path
+  while read -r kind path; do
+    case "$kind" in card|usb) echo "$path"; return ;; esac
+  done < <(targets)
+  mkdir -p "$STAGE"; echo "$STAGE"   # Mac-only: stage in RAM, copy, then delete
+}
+
+copy_out() {  # copy_out SUBDIR ITEM_RELATIVE_PATH   (from the primary to the other targets)
+  local base=$1 rel=$2 src kind path
+  src=$base/$rel
+  while read -r kind path; do
+    [ "$path" = "$base" ] && continue
+    case "$kind" in
+      usb|card) say "copying to $kind..."; mkdir -p "$path/$(dirname "$rel")"
+                rsync -rt "$src" "$path/$(dirname "$rel")/" || say "  copy to $kind FAILED" ;;
+      mac) say "sending to the Mac..."
+           rsync -rt -e "ssh -i $RIPS/.mediacap/mac_key -o StrictHostKeyChecking=accept-new -o BatchMode=yes" \
+             "$src" "$path/$(dirname "$rel")/" || say "  send to the Mac FAILED (is it awake, and paired?)" ;;
+    esac
+  done < <(targets)
+  [ "$base" = "$STAGE" ] && rm -rf "${STAGE:?}/${rel:?}"
+  return 0
+}
+
+cmd_disc() {
+  load_info
+  if ! has_disc; then echo "No disc"; return; fi
+  local label audio state
+  label=$(get MEDIACAP_LABEL); audio=$(get ID_CDROM_MEDIA_TRACK_COUNT_AUDIO); state=$(get ID_CDROM_MEDIA_STATE)
+  case "$(media_type)" in *-ROM) state=${state:-pressed} ;; esac
+  printf '%s, %s' "$(media_type)" "${state:-?}"
+  [ -n "$label" ] && printf ', "%s"' "$label"
+  [ "${audio:-0}" -gt 0 ] && printf ', %s audio tracks' "$audio"
+  echo
+}
+
+rip_audio() {
+  local base=$1 toc meta found n i t title tartist artist album date rel dsuf=""
+  toc=$(remote cdtoc) || die "couldn't read the track list"
+  [ -n "$toc" ] || die "no audio tracks"
+  n=$(printf '%s\n' "$toc" | wc -l)
+  meta='{"found": false}'
+  if [ "$LOOKUP" = 1 ]; then
+    say "Looking the disc up on MusicBrainz..."
+    meta=$( { remote discid; printf '%s\n' "$toc"; } | MEDIACAP_DATA_TRACKS=$(get ID_CDROM_MEDIA_TRACK_COUNT_DATA) python3 -I /usr/local/bin/mbtag.py) || meta='{"found": false}'
+  fi
+  found=$(printf '%s' "$meta" | jq_get 'd.get("found")')
+  if [ "$found" = True ]; then
+    artist=$(printf '%s' "$meta" | jq_get 'd["artist"]'); album=$(printf '%s' "$meta" | jq_get 'd["album"]')
+    date=$(printf '%s' "$meta" | jq_get 'd["date"]')
+    [ "$(printf '%s' "$meta" | jq_get 'd["discs"]')" -gt 1 ] && dsuf=" (disc $(printf '%s' "$meta" | jq_get 'd["disc"]'))"
+    rel="Rips/$(fs_name "$artist")/$(fs_name "$album${date:+ ($date)}$dsuf")"
+    say "Found: $artist - $album${date:+ ($date)}$dsuf"
+  else
+    rel="Rips/Unknown/$(fs_name "$(get MEDIACAP_LABEL)")"; [ "$rel" = "Rips/Unknown/" ] && rel="Rips/Unknown/CD $(date +%Y-%m-%d %H%M)"
+    say "Not found on MusicBrainz; naming tracks by number."
+  fi
+  [ -e "$base/$rel" ] && { say "Already ripped: $rel"; return 2; }
+  mkdir -p "$base/$rel"
+  i=0
+  local total done=0 len disc_title=${album:-Audio CD}${artist:+ - $artist}
+  total=$(awk '{s += $3 * 2352 + 44} END {print s}' <<< "$toc")
+  while read -r t _ len; do
+    i=$((i + 1))
+    if [ "$found" = True ]; then
+      title=$(printf '%s' "$meta" | jq_get "d['tracks'][$((i - 1))]['title']")
+      tartist=$(printf '%s' "$meta" | jq_get "d['tracks'][$((i - 1))]['artist']")
+    else title=$(printf 'Track %02d' "$i"); tartist=""; fi
+    say "  track $i of $n: $title"
+    local tags=(-T "TITLE=$title" -T "TRACKNUMBER=$i" -T "TRACKTOTAL=$n")
+    [ "$found" = True ] && tags+=(-T "ARTIST=$tartist" -T "ALBUMARTIST=$artist" -T "ALBUM=$album" -T "DATE=$date"
+      -T "MUSICBRAINZ_ALBUMID=$(printf '%s' "$meta" | jq_get 'd["release_id"]')"
+      -T "MUSICBRAINZ_DISCID=$(printf '%s' "$meta" | jq_get 'd["discid"]')"
+      -T "DISCNUMBER=$(printf '%s' "$meta" | jq_get 'd["disc"]')" -T "DISCTOTAL=$(printf '%s' "$meta" | jq_get 'd["discs"]')")
+    remote read-track "$t" 2>/dev/null < /dev/null \
+      | prog pipe --done "$done" --total "$total" --title "$disc_title" --label "Track $i of $n: $title" \
+      | flac -s --best -f "${tags[@]}" -o "$base/$rel/$(printf '%02d' "$i") $(fs_name "$title").flac" - \
+      || { say "Track $i FAILED; partial rip left in $rel"; return 1; }
+    done=$(( done + len * 2352 + 44 ))
+  done <<< "$toc"
+  printf '%s\n' "$meta" > "$base/$rel/.musicbrainz.json"
+  say "Saved $n tracks: $rel"
+  copy_out "$base" "$rel"
+}
+
+rip_image() {
+  local base=$1 blocks label rel
+  blocks=$(get MEDIACAP_BLOCKS); [ -n "$blocks" ] && [ "$blocks" -gt 0 ] || die "can't read the disc's size"
+  label=$(fs_name "$(get MEDIACAP_LABEL)"); label=${label:-disc $(date +%Y-%m-%d %H%M)}
+  rel="Images/$label.iso"; local k=1
+  while [ -e "$base/$rel" ]; do k=$((k + 1)); rel="Images/$label ($k).iso"; done
+  mkdir -p "$base/Images"
+  say "Copying $(media_type) to $rel ($(( blocks * 2048 / 1048576 )) MB)..."
+  remote read-image | prog pipe --done 0 --total $(( blocks * 2048 )) --title "Copying $(media_type)" --label "$rel" > "$base/$rel.part"
+  local rc=${PIPESTATUS[0]}
+  if [ "$rc" = 3 ]; then
+    say "Unreadable spots; reading again in rescue mode (zeros where it can't read)..."
+    rm -f "$base/$rel.part"; rel="${rel%.iso} (damaged).iso"
+    remote read-image --rescue | prog pipe --done 0 --total $(( blocks * 2048 )) --title "Rescuing $(media_type)" --label "$rel" > "$base/$rel.part"
+    rc=${PIPESTATUS[0]}
+  fi
+  [ "$rc" = 0 ] || { say "Read FAILED (partial: $rel.part)"; return 1; }
+  mv "$base/$rel.part" "$base/$rel"
+  say "Saved $rel"
+  copy_out "$base" "$rel"
+}
+
+cmd_rip() {
+  local image=0; [ "${1:-}" = --image ] && image=1
+  load_info
+  has_disc || die "no disc in the drive"
+  [ "$(get ID_CDROM_MEDIA_STATE)" = blank ] && die "the disc is blank"
+  local base; base=$(primary_dir)
+  [ "${IN_BATCH:-0}" = 1 ] || { prog init; trap 'prog finish' EXIT; }
+  if [ "$image" = 0 ] && [ "$(get ID_CDROM_MEDIA_TRACK_COUNT_AUDIO)" -gt 0 ] 2>/dev/null; then
+    rip_audio "$base"
+  else
+    rip_image "$base"
+  fi
+}
+
+cmd_batch() {
+  local n=0 waiting=0 rc
+  # Stopping ejects: a disc in the drive always means work in progress.
+  trap 'echo; say "Stopped after $n disc(s); ejecting."; remote eject >/dev/null 2>&1; prog finish; exit 130' INT TERM
+  export IN_BATCH=1; prog init
+  say "Batch mode. Put in a disc; each one is ripped, then ejected. Ctrl-C to stop."
+  while true; do
+    load_info
+    if ! has_disc || [ "$(get ID_CDROM_MEDIA_STATE)" = blank ]; then
+      [ "$waiting" = 1 ] || { say ""; say "Waiting for a disc... ($n done)"; waiting=1; }
+      sleep 3; continue
+    fi
+    waiting=0
+    say ""; say "== $(cmd_disc)"
+    ( cmd_rip ); rc=$?
+    case $rc in 0) n=$((n + 1)) ;; 2) ;; *) say "That disc didn't rip." ;; esac
+    remote eject >/dev/null 2>&1
+    sleep 4
+  done
+}
+
+cmd_burn() {
+  local src=$1 blocks iso_args=() label
+  [ -e "$src" ] || die "no such file or folder: $src"
+  load_info
+  has_disc || die "no disc in the drive"
+  case "$(media_type)" in *-ROM) die "that's a pressed disc; put in a blank one" ;; esac
+  local blank_flag=""
+  if [ "$(get ID_CDROM_MEDIA_STATE)" != blank ]; then
+    case "$(media_type)" in *RW*) blank_flag=--blank ;; *) die "the disc isn't blank" ;; esac
+  fi
+  if [ -d "$src" ]; then
+    label=$(basename "$src" | tr -c 'A-Za-z0-9_' '_' | cut -c1-32 | tr a-z A-Z)
+    iso_args=(-as mkisofs -r -J -joliet-long -iso-level 3 -V "$label")
+    blocks=$(xorriso "${iso_args[@]}" -print-size "$src" 2>/dev/null)
+    xorriso "${iso_args[@]}" -o - "$src" 2>/dev/null | remote burn --tsize "$blocks" $blank_flag || die "burn failed"
+  else
+    blocks=$(( $(stat -c %s "$src") / 2048 ))
+    remote burn --tsize "$blocks" $blank_flag < "$src" || die "burn failed"
+  fi
+  say "Verifying..."
+  local want got
+  if [ -d "$src" ]; then want=$(xorriso "${iso_args[@]}" -o - "$src" 2>/dev/null | md5sum | cut -d' ' -f1)
+  else want=$(md5sum < "$src" | cut -d' ' -f1); fi
+  got=$(remote md5 "$blocks") || die "burned, but couldn't read it back; eject and reinsert to check"
+  [ "$got" = "$want" ] && say "Burned and verified." || die "VERIFY FAILED: the disc doesn't match"
+}
+
+case "${1:-}" in
+  disc) cmd_disc ;;
+  rip) shift; cmd_rip "$@" ;;
+  batch) cmd_batch ;;
+  burn) shift; cmd_burn "$@" ;;
+  targets) targets ;;
+  *) sed -n '2,8p' "$0"; exit 2 ;;
+esac
